@@ -63,10 +63,22 @@ bool IsSpace(char c)
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+char Lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+}
+
+bool SameText(const char *a, const char *b)
+{
+    while (*a && Lower(*a) == Lower(*b))
+        ++a, ++b;
+    return Lower(*a) == Lower(*b);
+}
+
 bool EndsWith(const char *text, const char *end)
 {
     const size_t a = strlen(text), b = strlen(end);
-    return a >= b && _stricmp(text + a - b, end) == 0;
+    return a >= b && SameText(text + a - b, end);
 }
 
 // Length of the text that matches, or 0.

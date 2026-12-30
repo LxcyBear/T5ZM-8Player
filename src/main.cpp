@@ -9,7 +9,7 @@
 
 extern "C" DWORD ExCreateThread(PHANDLE handle, DWORD stackSize, LPDWORD threadId, PVOID apiThreadStartup,
                                 LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD creationFlags);
-extern "C" VOID XapiThreadStartup(VOID(__cdecl *start)(VOID *), VOID *context);
+extern "C" VOID ExTerminateThread(DWORD exitCode);
 
 typedef char dvar_s;
 
@@ -64,6 +64,10 @@ const auto com_maxclients = reinterpret_cast<char *const *>(0x83195ED8);
 const auto systemlink = reinterpret_cast<char *const *>(0x836186B8);
 const auto sv_mapname = reinterpret_cast<char *const *>(0x835A7464);
 
+// Test players without having to type anything; only for test builds.
+#ifndef DEFAULT_BOTS
+#define DEFAULT_BOTS 0
+#endif
 const dvar_s *sv_testbots = nullptr;
 int botCount = 0;
 bool botsAdded = false;
@@ -104,7 +108,7 @@ void RegisterDvars()
 {
     if (sv_testbots)
         return;
-    sv_testbots = Dvar_RegisterInt("sv_testbots", 0, 0, SUPPORTED_CLIENTS - 1, 0, "Test players to add to a game");
+    sv_testbots = Dvar_RegisterInt("sv_testbots", DEFAULT_BOTS, 0, SUPPORTED_CLIENTS - 1, 0, "Test players to add to a game");
 }
 
 void EnterWorld(char *client)
@@ -115,12 +119,32 @@ void EnterWorld(char *client)
     SV_ClientEnterWorld(client, &cmd);
 }
 
+// Instead of _snprintf, which needs the C runtime (see ModuleEntry).
+char *Append(char *to, const char *text)
+{
+    while (*text)
+        *to++ = *text++;
+    *to = 0;
+    return to;
+}
+
+char *AppendNumber(char *to, unsigned int number)
+{
+    if (number >= 10)
+        to = AppendNumber(to, number / 10);
+    const char digit[2] = {static_cast<char>('0' + number % 10), 0};
+    return Append(to, digit);
+}
+
 bool AddBot()
 {
     char connect[256];
-    _snprintf_s(connect, ARRAYSIZE(connect), _TRUNCATE,
-                "connect \"\\protocol\\%d\\challenge\\0\\xuid\\0\\name\\Bot%d\\rate\\25000\\natType\\1\"", PROTOCOL,
-                botCount + 1);
+    char *end = connect;
+    end = Append(end, "connect \"\\protocol\\");
+    end = AppendNumber(end, PROTOCOL);
+    end = Append(end, "\\challenge\\0\\xuid\\0\\name\\Bot");
+    end = AppendNumber(end, botCount + 1);
+    Append(end, "\\rate\\25000\\natType\\1\"");
 
     netadr_t address = {};
     address.port = static_cast<unsigned short>(botCount + 1);
@@ -281,13 +305,12 @@ void CG_GetPlayerColor_Hook(int clientNum, const char *dvarName, float *color)
         memcpy(color, MORE[clientNum - 4], sizeof(MORE[0]));
 }
 
-Detour Scr_AddSourceBuffer_Detour;
-char *Scr_AddSourceBuffer_Hook(int inst, const char *filename, const char *extFilename, const char *codePos,
-                               bool archive)
+// Called instead of the game's function, which may be hooked by CodXe: the text we get is the one that will be used.
+char *AddSourceBuffer(int inst, const char *filename, const char *extFilename, const char *codePos, bool archive)
 {
-    return scripts::Adjust(extFilename, Scr_AddSourceBuffer_Detour.GetOriginal<char *(*)(
-                                            int, const char *, const char *, const char *, bool)>()(
-                                            inst, filename, extFilename, codePos, archive));
+    typedef char *(*Scr_AddSourceBuffer_t)(int, const char *, const char *, const char *, bool);
+    return scripts::Adjust(extFilename, reinterpret_cast<Scr_AddSourceBuffer_t>(0x824267F0)(inst, filename, extFilename,
+                                                                                         codePos, archive));
 }
 
 struct Hook
@@ -306,7 +329,6 @@ Hook hooks[] = {
     {&SV_SpawnServer_Detour, 0x823C2B28, SV_SpawnServer_Hook},
     {&SV_SetupSnapshotJob_Detour, 0x823C9B68, SV_SetupSnapshotJob_Hook},
     {&CG_GetPlayerColor_Detour, 0x82401670, CG_GetPlayerColor_Hook},
-    {&Scr_AddSourceBuffer_Detour, 0x824267F0, Scr_AddSourceBuffer_Hook},
 };
 
 DWORD WINAPI NotifyThread(LPVOID)
@@ -318,6 +340,7 @@ DWORD WINAPI NotifyThread(LPVOID)
     if (queue)
         queue(34, 0xFF, 1, // exclamation mark, any user, system area
                L"Open Source Modding Forever - Love from the CodXe Community", NULL);
+    ExTerminateThread(0); // started without the runtime around it: must not return
     return 0;
 }
 
@@ -328,7 +351,7 @@ void StartThread(LPTHREAD_START_ROUTINE start, DWORD flags)
 {
     HANDLE thread = NULL;
     DWORD id = 0;
-    ExCreateThread(&thread, 0, &id, reinterpret_cast<PVOID>(XapiThreadStartup), start, NULL, flags);
+    ExCreateThread(&thread, 0, &id, NULL, start, NULL, flags);
     if (thread)
         CloseHandle(thread);
 }
@@ -337,7 +360,7 @@ void InstallWhenLoaded()
 {
     if (!tables::GameIsUnpatched())
         return;
-    if (!tables::Apply())
+    if (!tables::Apply(AddSourceBuffer))
         return;
     sv_testbots = nullptr;
     for (int i = 0; i < ARRAYSIZE(hooks); ++i)
@@ -368,7 +391,11 @@ DWORD WINAPI Watch(LPVOID)
 }
 } // namespace
 
-BOOL WINAPI DllMain(HANDLE, DWORD reason, LPVOID)
+// The entry point of the file, instead of the C runtime's. A console loads this plugin at boot in the system process, where the runtime
+// would reserve a thread slot (TLS) for itself; in the game that number is one of the game's own slots, and at every thread that starts or
+// ends the runtime would write to it or free what is in it. So: no C runtime here, and nothing that needs it (printf, malloc, new, atexit).
+// The constructors of the Detour objects are not run either: they do nothing but register destructors.
+extern "C" __declspec(safebuffers) BOOL WINAPI ModuleEntry(HANDLE, DWORD reason, LPVOID)
 {
     static LONG started;
     if (reason == DLL_PROCESS_ATTACH && InterlockedCompareExchange(&started, 1, 0) == 0)

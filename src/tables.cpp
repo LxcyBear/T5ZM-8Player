@@ -108,7 +108,11 @@ const Jump JUMPS[] = {JUMP_SITES(JUMP)};
 // Not a hook in C++: its callers know which registers it leaves alone and keep values in them.
 const unsigned int FIND_ACTOR = 0x8214A568, FIND_ACTOR_ORIGINAL = 0x1D6B047C;
 const int FIND_ACTOR_WORDS = 13;
-static_assert(sizeof(JUMPS) / sizeof(JUMPS[0]) * 12 + FIND_ACTOR_WORDS * 4 <= UNUSED_CODE_SIZE, "jumps");
+// The two calls of Scr_AddSourceBuffer. Not a hook on the function: CodXe hooks it too and gives out a map's own scripts without calling the
+// next hook, so which scripts we got to see depended on who came last (on a console: CodXe).
+const unsigned int SCRIPT_CALLS[] = {0x8241C7B0, 0x8242539C}, SCRIPT_FUNCTION = 0x824267F0;
+const int SCRIPT_WORDS = 4;
+static_assert(sizeof(JUMPS) / sizeof(JUMPS[0]) * 12 + (FIND_ACTOR_WORDS + SCRIPT_WORDS) * 4 <= UNUSED_CODE_SIZE, "jumps");
 
 unsigned int Read(unsigned int address)
 {
@@ -161,17 +165,20 @@ unsigned int AddressOf(Table table)
     return 0;
 }
 
-bool Expect(unsigned int address, unsigned int original)
-{
-    if (Read(address) == original)
-        return true;
-    DbgPrint("[t5_8p] %08X is %08X instead of %08X: nothing changed\n", address, Read(address), original);
-    return false;
-}
-
 unsigned int FirstWord(unsigned int address)
 {
     return MmIsAddressValid(reinterpret_cast<void *>(address)) ? Read(address) : 0;
+}
+
+bool Expect(unsigned int address, unsigned int original)
+{
+    const unsigned int now = FirstWord(address); // 0 while that part of the game is not in memory yet
+    if (now == original)
+        return true;
+    static int reported;
+    if (reported++ < 3)
+        DbgPrint("[t5_8p] %08X is %08X instead of %08X: not yet\n", address, now, original);
+    return false;
 }
 } // namespace
 
@@ -198,12 +205,9 @@ bool GameIsPatched()
     return FirstWord(UNUSED_CODE) != 0 && FirstWord(0x823C6360) >> 16 == 0x3C00;
 }
 
-bool Apply()
+bool Apply(const void *scriptLoader)
 {
-    static bool refused;
-    if (refused)
-        return false;
-    refused = true;
+    // On a console the game and its update come in bit by bit: when something does not fit yet, the caller tries again.
     for (int i = 0; i < ARRAYSIZE(PATCHES); ++i)
         if (!Expect(PATCHES[i].address, PATCHES[i].original))
             return false;
@@ -215,8 +219,9 @@ bool Apply()
             return false;
     if (!Expect(FIND_ACTOR, FIND_ACTOR_ORIGINAL))
         return false;
-    refused = false;
-
+    for (int i = 0; i < ARRAYSIZE(SCRIPT_CALLS); ++i)
+        if (!Expect(SCRIPT_CALLS[i], Branch(SCRIPT_CALLS[i], SCRIPT_FUNCTION) | 1))
+            return false;
     for (int i = 0; i < ARRAYSIZE(PATCHES); ++i)
         if (PATCHES[i].group & TEST_GROUPS)
             Write(PATCHES[i].address, PATCHES[i].patched);
@@ -266,7 +271,16 @@ bool Apply()
         for (int i = 0; i < FIND_ACTOR_WORDS; ++i)
             Write(room + i * 4, findActor[i]);
         Write(FIND_ACTOR, Branch(FIND_ACTOR, room));
+        room += FIND_ACTOR_WORDS * 4;
     }
+    const unsigned int loader = reinterpret_cast<unsigned int>(scriptLoader);
+    Write(room, 0x3D600000 | loader >> 16);               // lis r11, high
+    Write(room + 4, 0x616B0000 | (loader & 0xFFFF));      // ori r11, r11, low
+    Write(room + 8, 0x7D6903A6);                          // mtctr r11
+    Write(room + 12, 0x4E800420);                         // bctr
+    for (int i = 0; i < ARRAYSIZE(SCRIPT_CALLS); ++i)
+        Write(SCRIPT_CALLS[i], Branch(SCRIPT_CALLS[i], room) | 1);
+
     DbgPrint("[t5_8p] %d patches, %d jumps\n", ARRAYSIZE(PATCHES), ARRAYSIZE(JUMPS));
     return true;
 }
