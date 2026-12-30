@@ -10,7 +10,7 @@ auto Hunk_AllocateTempMemoryHighInternal = reinterpret_cast<void *(*)(int size)>
 
 struct Rule
 {
-    const char *file; // end of the file name
+    const char *file; // end of the file name; empty: every script
     const char *find; // spaces and line breaks do not matter
     const char *replace;
 };
@@ -30,6 +30,21 @@ const Rule RULES[] = {
     {"maps/_zombiemode_load.gsc", "self.entity_num = self GetEntityNumber();",
      "self.entity_num = ( self GetEntityNumber() ) % 4;"},
     {"maps/_loadout.gsc", "entity_num = self GetEntityNumber();", "entity_num = ( self GetEntityNumber() ) % 4;"},
+    // Maps give out their characters and arms with a switch on the player number that knows 0 to 3. An empty file
+    // name means every script, so this works for any map: player 5 gets what the map gives player 1, and so on.
+    {"", "switch( entity_num )", "switch( entity_num % 4 )"},
+    {"", "switch( self.entity_num )", "switch( self.entity_num % 4 )"},
+    // A map that names no characters gets a marine whose model is not on the console, so nobody has a body. Use the
+    // characters of Kino der Toten instead. Maps with their own characters never get here.
+    {"maps/_loadout.gsc", "mptype\\player_t5_zm::precache();", "mptype\\player_t5_zm_theater::precache();"},
+    {"maps/_loadout.gsc", "case 0: character\\c_usa_marine_michael_carter_player_zm::main();",
+     "case 0: character\\c_usa_dempsey_zt::main();"},
+    {"maps/_loadout.gsc", "case 1: character\\c_usa_marine_michael_carter_player_zm::main();",
+     "case 1: character\\c_rus_nikolai_zt::main();"},
+    {"maps/_loadout.gsc", "case 2: character\\c_usa_marine_michael_carter_player_zm::main();",
+     "case 2: character\\c_jap_takeo_zt::main();"},
+    {"maps/_loadout.gsc", "case 3: character\\c_usa_marine_michael_carter_player_zm::main();",
+     "case 3: character\\c_ger_richtofen_zt::main();"},
     // There are only values for 1 to 4 players.
     {"maps/_zombiemode.gsc", "\"zombie_score_start_\"+players.size+\"p\"",
      "\"zombie_score_start_\"+int( min( players.size, 4 ) )+\"p\""},
@@ -97,7 +112,8 @@ char *Adjust(const char *fileName, char *text)
             length += matched ? newLength : 1;
             at += matched ? matched : 1;
         }
-        DbgPrint("[t5_8p] script %s: change %d made %d times\n", fileName, i, count);
+        if (count != 0 || rule.file[0])
+            DbgPrint("[t5_8p] script %s: change %d made %d times\n", fileName, i, count);
         if (count == 0)
             continue;
         char *copy = static_cast<char *>(Hunk_AllocateTempMemoryHighInternal(length + 1));
