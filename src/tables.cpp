@@ -88,6 +88,7 @@ struct Snapshots
     // what the worker threads read
     int jobNextEntities[MAX_CLIENTS];
     void *jobEntities[MAX_CLIENTS], *jobClients[MAX_CLIENTS], *jobActors[MAX_CLIENTS], *jobAnims[MAX_CLIENTS];
+    char keys[MAX_CLIENTS][0x24]; // address and key of each player's console, for the lobby
 };
 __declspec(align(128)) Snapshots snapshots;
 
@@ -95,6 +96,10 @@ __declspec(align(128)) Snapshots snapshots;
 // The game unpacks a lobby message here. Its old place holds the lobby members now.
 __declspec(align(16)) char lobbyBuffer[0x10000];
 #endif
+
+// Com_Error's call that makes its text, and the last 4 instructions of the unused function.
+const unsigned int ERROR_CALL = 0x82313304, ERROR_FORMAT = 0x825EADE0, ERROR_JUMP = 0x8253A69C;
+const unsigned int VOICE_POOL = 0x82635688, VOICE_POOL_NONE = 0xFFFFFFFF, VOICE_ENGINE = 0x823AD880;
 
 struct Jump
 {
@@ -131,6 +136,15 @@ unsigned int Branch(unsigned int from, unsigned int to)
 }
 
 // What the code has to load, seen from the address it loads now.
+void WriteFarJump(unsigned int address, const void *target)
+{
+    const unsigned int to = reinterpret_cast<unsigned int>(target);
+    Write(address, 0x3D600000 | to >> 16);          // lis r11, high
+    Write(address + 4, 0x616B0000 | (to & 0xFFFF)); // ori r11, r11, low
+    Write(address + 8, 0x7D6903A6);                 // mtctr r11
+    Write(address + 12, 0x4E800420);                // bctr
+}
+
 unsigned int AddressOf(Table table)
 {
     switch (table)
@@ -182,6 +196,13 @@ bool Expect(unsigned int address, unsigned int original)
 }
 } // namespace
 
+// No processor may go on with old instructions it has in its cache.
+static __declspec(naked) __declspec(noinline) void ForgetInstructions(const void *)
+{
+    __emit(0x7C001FAC); // icbi 0, r3
+    __emit(0x4E800020); // blr
+}
+
 namespace tables
 {
 void Flush(const void *address, unsigned int size)
@@ -190,6 +211,15 @@ void Flush(const void *address, unsigned int size)
     for (const char *end = static_cast<const char *>(address) + size; line < end; line += 128)
         __dcbst(0, line);
     __sync();
+    for (line = reinterpret_cast<const char *>(reinterpret_cast<unsigned int>(address) & ~127u); line < static_cast<const char *>(address) + size;
+         line += 128)
+        ForgetInstructions(line);
+    __sync();
+}
+
+bool GameHasStarted()
+{
+    return FirstWord(VOICE_POOL) != VOICE_POOL_NONE;
 }
 
 bool GameIsUnpatched()
@@ -205,7 +235,7 @@ bool GameIsPatched()
     return FirstWord(UNUSED_CODE) != 0 && FirstWord(0x823C6360) >> 16 == 0x3C00;
 }
 
-bool Apply(const void *scriptLoader)
+bool Apply(const void *scriptLoader, const void *errorText)
 {
     // On a console the game and its update come in bit by bit: when something does not fit yet, the caller tries again.
     for (int i = 0; i < ARRAYSIZE(PATCHES); ++i)
@@ -217,6 +247,8 @@ bool Apply(const void *scriptLoader)
     for (int i = 0; i < ARRAYSIZE(JUMPS); ++i)
         if (!Expect(JUMPS[i].address, JUMPS[i].original))
             return false;
+    if (!Expect(ERROR_CALL, Branch(ERROR_CALL, ERROR_FORMAT) | 1))
+        return false;
     if (!Expect(FIND_ACTOR, FIND_ACTOR_ORIGINAL))
         return false;
     for (int i = 0; i < ARRAYSIZE(SCRIPT_CALLS); ++i)
@@ -273,13 +305,24 @@ bool Apply(const void *scriptLoader)
         Write(FIND_ACTOR, Branch(FIND_ACTOR, room));
         room += FIND_ACTOR_WORDS * 4;
     }
-    const unsigned int loader = reinterpret_cast<unsigned int>(scriptLoader);
-    Write(room, 0x3D600000 | loader >> 16);               // lis r11, high
-    Write(room + 4, 0x616B0000 | (loader & 0xFFFF));      // ori r11, r11, low
-    Write(room + 8, 0x7D6903A6);                          // mtctr r11
-    Write(room + 12, 0x4E800420);                         // bctr
+    WriteFarJump(room, scriptLoader);
     for (int i = 0; i < ARRAYSIZE(SCRIPT_CALLS); ++i)
         Write(SCRIPT_CALLS[i], Branch(SCRIPT_CALLS[i], room) | 1);
+
+    WriteFarJump(ERROR_JUMP, errorText);
+    Write(ERROR_CALL, Branch(ERROR_CALL, ERROR_JUMP) | 1);
+
+#if LOBBY >= 2
+    // The voice engine for 8 other players needs more than the 512 KB pool the game makes at its first allocation. If that was before us,
+    // voice stays at 4 others.
+    if (Read(VOICE_POOL) != VOICE_POOL_NONE)
+    {
+        for (int i = 0; i < ARRAYSIZE(PATCHES); ++i)
+            if (PATCHES[i].address >= VOICE_ENGINE && PATCHES[i].address < VOICE_ENGINE + 0x108)
+                Write(PATCHES[i].address, PATCHES[i].original);
+        DbgPrint("[t5_8p] voice pool was made already: voice for 4 others\n");
+    }
+#endif
 
     DbgPrint("[t5_8p] %d patches, %d jumps\n", ARRAYSIZE(PATCHES), ARRAYSIZE(JUMPS));
     return true;

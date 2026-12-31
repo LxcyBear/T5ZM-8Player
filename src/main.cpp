@@ -4,12 +4,14 @@
 #include <stdio.h>
 #include <string.h>
 #include "detour.h"
+#include "lobby.h"
 #include "scripts.h"
 #include "tables.h"
 
 extern "C" DWORD ExCreateThread(PHANDLE handle, DWORD stackSize, LPDWORD threadId, PVOID apiThreadStartup,
                                 LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD creationFlags);
 extern "C" VOID ExTerminateThread(DWORD exitCode);
+extern "C" BOOL MmIsAddressValid(PVOID address);
 
 typedef char dvar_s;
 
@@ -187,10 +189,17 @@ int NET_OutOfBandPrint_Hook(int socket, netadr_t to, const char *text)
     return NET_OutOfBandPrint_Detour.GetOriginal<decltype(NET_OutOfBandPrint)>()(socket, to, text);
 }
 
+#if LOBBY >= 2
+void KeepLobbySize();
+#endif
+
 Detour SV_RunFrame_Detour;
 void SV_RunFrame_Hook()
 {
     SV_RunFrame_Detour.GetOriginal<decltype(SV_RunFrame)>()();
+#if LOBBY >= 2
+    KeepLobbySize();
+#endif
 
     const int time = *svs_time;
     if (!sv_testbots || IntValue(sv_testbots) == 0 || !*svs_clients || InMenus())
@@ -306,12 +315,84 @@ void CG_GetPlayerColor_Hook(int clientNum, const char *dvarName, float *color)
 }
 
 // Called instead of the game's function, which may be hooked by CodXe: the text we get is the one that will be used.
+// Every error of the game, in the debug output with the functions it came from. args is Com_Error's own va_list: 0x20 above its caller's stack.
+int ErrorText(char *text, int size, const char *format, char *args)
+{
+    typedef int (*Format_t)(char *, int, const char *, char *);
+    const int result = reinterpret_cast<Format_t>(0x825EADE0)(text, size, format, args);
+    text[size - 1] = 0;
+    unsigned int from[6] = {0};
+    char *stack = args - 0x20;
+    for (int i = 0; i < ARRAYSIZE(from); ++i)
+    {
+        if ((reinterpret_cast<unsigned int>(stack) & 7) || !MmIsAddressValid(stack - 8) || !MmIsAddressValid(stack))
+            break;
+        from[i] = *reinterpret_cast<unsigned int *>(stack - 8);
+        char *const next = *reinterpret_cast<char **>(stack);
+        if (next <= stack)
+            break;
+        stack = next;
+    }
+    DbgPrint("[t5_8p] game error from %08X %08X %08X %08X %08X %08X: %.300s\n", from[0], from[1], from[2], from[3], from[4], from[5], text);
+    return result;
+}
+
 char *AddSourceBuffer(int inst, const char *filename, const char *extFilename, const char *codePos, bool archive)
 {
     typedef char *(*Scr_AddSourceBuffer_t)(int, const char *, const char *, const char *, bool);
     return scripts::Adjust(extFilename, reinterpret_cast<Scr_AddSourceBuffer_t>(0x824267F0)(inst, filename, extFilename,
                                                                                          codePos, archive));
 }
+
+#if LOBBY >= 2
+// Private and system link lobbies hold 8 players. Everything on Xbox Live that finds its players by itself keeps 4: the others there do
+// not have this module.
+const auto party_maxplayers = reinterpret_cast<char *const *>(0x83649A58);
+const auto xblive_privatematch = reinterpret_cast<char *const *>(0x83195F3C);
+const auto xblive_rankedmatch = reinterpret_cast<char *const *>(0x831544C4);
+auto Dvar_SetInt = reinterpret_cast<void (*)(void *dvar, int value)>(0x8237B768);
+
+void SetLobbySize(int size)
+{
+    if (IntValue(*party_maxplayers) != size)
+        Dvar_SetInt(*party_maxplayers, size);
+}
+
+// The configuration file that runs when a lobby opens sets 4 again: the lobby we host keeps the size it was made with.
+void KeepLobbySize()
+{
+    const char *const lobby = reinterpret_cast<const char *>(0x83649F38);
+    const int *const session = *reinterpret_cast<const int *const *>(lobby);
+    if (!session || !session[1] || !*reinterpret_cast<const int *>(lobby + 0x1B08) || !*reinterpret_cast<const int *>(lobby + 0x1B00))
+        return;
+    const int size = session[0x50 / 4] + session[0x54 / 4];
+    if (size == STOCK_MAX_CLIENTS || size == SUPPORTED_CLIENTS)
+        SetLobbySize(size);
+}
+
+Detour OpenGameLobby_Detour;
+void OpenGameLobby_Hook()
+{
+    const bool is8 = !(*xblive_rankedmatch)[0x18] && ((*xblive_privatematch)[0x18] || (*systemlink)[0x18]);
+    SetLobbySize(is8 ? SUPPORTED_CLIENTS : STOCK_MAX_CLIENTS);
+    OpenGameLobby_Detour.GetOriginal<void (*)()>()();
+    KeepLobbySize();
+    DbgPrint("[t5_8p] lobby for %d players\n", IntValue(*party_maxplayers));
+}
+
+// The party of friends that goes from one lobby to the next, also into public games.
+Detour OpenOwnParty_Detour, OpenOwnPartySystemLink_Detour;
+void OpenOwnParty_Hook()
+{
+    SetLobbySize(STOCK_MAX_CLIENTS);
+    OpenOwnParty_Detour.GetOriginal<void (*)()>()();
+}
+void OpenOwnPartySystemLink_Hook()
+{
+    SetLobbySize(STOCK_MAX_CLIENTS);
+    OpenOwnPartySystemLink_Detour.GetOriginal<void (*)()>()();
+}
+#endif
 
 struct Hook
 {
@@ -329,6 +410,11 @@ Hook hooks[] = {
     {&SV_SpawnServer_Detour, 0x823C2B28, SV_SpawnServer_Hook},
     {&SV_SetupSnapshotJob_Detour, 0x823C9B68, SV_SetupSnapshotJob_Hook},
     {&CG_GetPlayerColor_Detour, 0x82401670, CG_GetPlayerColor_Hook},
+#if LOBBY >= 2
+    {&OpenGameLobby_Detour, 0x823DC058, OpenGameLobby_Hook},
+    {&OpenOwnParty_Detour, 0x823DC1D8, OpenOwnParty_Hook},
+    {&OpenOwnPartySystemLink_Detour, 0x823DAD68, OpenOwnPartySystemLink_Hook},
+#endif
 };
 
 DWORD WINAPI NotifyThread(LPVOID)
@@ -360,7 +446,8 @@ void InstallWhenLoaded()
 {
     if (!tables::GameIsUnpatched())
         return;
-    if (!tables::Apply(AddSourceBuffer))
+    const bool wasRunning = tables::GameHasStarted();
+    if (!tables::Apply(AddSourceBuffer, ErrorText))
         return;
     sv_testbots = nullptr;
     for (int i = 0; i < ARRAYSIZE(hooks); ++i)
@@ -376,17 +463,20 @@ void InstallWhenLoaded()
         }
         tables::Flush(address, 16);
     }
-    DbgPrint("[t5_8p] installed\n");
+    DbgPrint("[t5_8p] installed at %u, the game %s\n", GetTickCount(), wasRunning ? "WAS RUNNING ALREADY" : "had not started");
     StartThread(NotifyThread, TITLE_THREAD);
 }
 
 // On a console the plugin is loaded at boot, long before the game, and stays when the game is closed.
+// The game has to be changed between the moment its code is complete and its first instruction. At normal priority the loader kept this
+// thread waiting until the game had been running for a second.
 DWORD WINAPI Watch(LPVOID)
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     for (;;)
     {
         InstallWhenLoaded();
-        Sleep(tables::GameIsPatched() ? 250 : 1);
+        Sleep(tables::GameIsPatched() ? 20 : 1);
     }
 }
 } // namespace
